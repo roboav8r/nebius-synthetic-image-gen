@@ -1,0 +1,16 @@
+{
+  "extends": "common.json",
+  "run_name": "defaults_20",
+  "description": "Isaac Sim as the tutorial ships it: stock-example density and Replicator's KittiWriter label defaults (25 px height floor, every semantic class). The unaudited arm of the blend experiment.",
+  "expect_gate": "fail",
+  "generator": {
+    "num_frames": 20,
+    "n_pallet": 2,
+    "n_pallet_truck": 1,
+    "n_forklift": 1,
+    "n_cardbox": 2,
+    "n_distractor": 1,
+    "bbox_height_threshold": 25,
+    "semantic_filter_predicate": "class:*"
+  }
+}

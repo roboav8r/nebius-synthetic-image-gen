@@ -1,0 +1,10 @@
+{
+  "extends": "common.json",
+  "run_name": "audited_20",
+  "description": "The generator after the audit: LOCO-matched density, 1 px height floor, target classes only, and the warehouse's own lighting (no added sphere lights, which washed frames out vs LOCO). The audited arm of the blend experiment.",
+  "expect_gate": "pass",
+  "generator": {
+    "num_frames": 20,
+    "n_lights": 0
+  }
+}

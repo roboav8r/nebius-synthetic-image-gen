@@ -55,6 +55,18 @@ DEFAULTS = {
     "placement_tries": 400,
     # Where objects that do not fit this frame are parked, out of every view.
     "parking_spot": [200.0, 200.0, -50.0],
+    # KittiWriter label settings. Replicator's own defaults are 25 and
+    # "class:*"; null predicate means "class: <TARGET_CLASSES>".
+    "bbox_height_threshold": 1,
+    "semantic_filter_predicate": None,
+    # Sphere lights above the scatter area, each drawn per frame from these
+    # ranges: intensity, radius (m), height (m), and an RGB tint per channel.
+    "n_lights": 4,
+    "light_intensity": [2000.0, 12000.0],
+    "light_radius_m": [3.0, 9.0],
+    "light_height_m": [5.0, 9.0],
+    "light_tint_min": [0.6, 0.6, 0.55],
+    "light_tint_max": [1.0, 1.0, 1.0],
 }
 
 
@@ -93,7 +105,6 @@ from pxr import Gf, Usd, UsdGeom, UsdLux  # noqa: E402
 
 OBJECT_ROOT = "/World/Sdg"
 LIGHT_ROOT = "/World/SdgLights"
-N_LIGHTS = 4
 
 
 def log(message: str) -> None:
@@ -352,19 +363,19 @@ def place_objects(rng, objects: dict[str, dict], reserved, area: Area, cfg: dict
     return len(placed) - len(reserved)
 
 
-def pose_lights(rng, lights: list, area: Area) -> None:
-    """Four sphere lights above the scatter area, random position, power and tint."""
+def pose_lights(rng, lights: list, area: Area, cfg: dict) -> None:
+    """Sphere lights above the scatter area, random position, power and tint."""
     for prim in lights:
         translate, orient, quat = pose_ops(prim, translate_and_orient_only=True)
         x = rng.uniform(area.cx - area.ex / 2, area.cx + area.ex / 2)
         y = rng.uniform(area.cy - area.ey / 2, area.cy + area.ey / 2)
-        translate.Set(Gf.Vec3d(x, y, rng.uniform(5.0, 9.0)))
+        translate.Set(Gf.Vec3d(x, y, rng.uniform(*cfg["light_height_m"])))
         orient.Set(quat(1.0, 0.0, 0.0, 0.0))
         light = UsdLux.SphereLight(prim)
-        light.CreateIntensityAttr().Set(rng.uniform(2000.0, 12000.0))
-        light.CreateRadiusAttr().Set(rng.uniform(3.0, 9.0))
-        light.CreateColorAttr().Set(Gf.Vec3f(rng.uniform(0.6, 1.0), rng.uniform(0.6, 1.0),
-                                             rng.uniform(0.55, 1.0)))
+        light.CreateIntensityAttr().Set(rng.uniform(*cfg["light_intensity"]))
+        light.CreateRadiusAttr().Set(rng.uniform(*cfg["light_radius_m"]))
+        light.CreateColorAttr().Set(Gf.Vec3f(*(rng.uniform(lo, hi) for lo, hi in
+                                               zip(cfg["light_tint_min"], cfg["light_tint_max"]))))
 
 
 def camera_rigs(area: Area) -> dict[str, dict]:
@@ -416,22 +427,23 @@ def camera_pose(prim) -> dict:
 
 
 def create_writer(render_products, output_dir: Path):
-    """KittiWriter, labelling only TARGET_CLASSES.
+    """KittiWriter, labelling only TARGET_CLASSES unless the config says otherwise.
 
     The semantic filter has to be passed to each annotator as well: since Kit
     109 an annotator created without one gets `*:*`, which overrides the
     writer's predicate and labels `floor`, `rack`, `wall` and everything else
     the warehouse ships with.
     """
-    predicate = "class: " + " | ".join(TARGET_CLASSES)
+    predicate = (CONFIG["semantic_filter_predicate"]
+                 or "class: " + " | ".join(TARGET_CLASSES))
     writer = rep.WriterRegistry.get("KittiWriter")
     writer.initialize(
         output_dir=str(output_dir),
         omit_semantic_type=True,
         semantic_filter_predicate=predicate,
-        # The default of 25 px drops small boxes; a third of real warehouse
-        # pallets are that small.
-        bbox_height_threshold=1,
+        # Replicator's default of 25 px drops small boxes; a third of real
+        # warehouse pallets are that small.
+        bbox_height_threshold=CONFIG["bbox_height_threshold"],
         partly_occluded_threshold=0.5,
         fully_visible_threshold=0.95,
         colorize_instance_segmentation=False,
@@ -516,7 +528,7 @@ def main() -> None:
     reserved = [(x, y, cfg["camera_clearance_m"]) for x, y in stands]
 
     lights = []
-    for i in range(N_LIGHTS):
+    for i in range(cfg["n_lights"]):
         path = f"{LIGHT_ROOT}/Sphere_{i}"
         prims.create_prim(prim_path=path, prim_type="SphereLight")
         lights.append(stage.GetPrimAtPath(path))
@@ -546,7 +558,7 @@ def main() -> None:
     for i in range(n_frames):
         n_placed.append(place_objects(place_rng, objects, reserved, area, cfg))
         drawn = pose_cameras(camera_rng, rigs, area)
-        pose_lights(light_rng, lights, area)
+        pose_lights(light_rng, lights, area, cfg)
         rep.orchestrator.step(delta_time=0.0, rt_subframes=rt_subframes)
         frames[str(i)] = {regime: {**camera_pose(rigs[regime]["prim"]), **drawn[regime]}
                           for regime in REGIMES}
