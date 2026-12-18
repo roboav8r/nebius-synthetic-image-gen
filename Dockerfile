@@ -11,4 +11,10 @@ ENV ACCEPT_EULA=Y PRIVACY_CONSENT=Y PYTHONUNBUFFERED=1
 # even to a directory it owns, so run as root. Kit renders the same either way.
 USER root
 
+# The base image's healthcheck greps Kit's log for AppReady at a path that
+# only exists for its own user. As root the log is elsewhere, so every job
+# turned unhealthy after 4 min and Nebius ended it in ERROR about 8 min later.
+# A batch job has nothing for a healthcheck to report.
+HEALTHCHECK NONE
+
 ENTRYPOINT ["/isaac-sim/python.sh", "-m", "sdg.run"]
