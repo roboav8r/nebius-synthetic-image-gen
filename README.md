@@ -33,11 +33,11 @@ Alternatively, you can [test the image locally](#testing-locally) before running
 1. **Build.** `nebius_job.py` builds the image (Isaac Sim 6.1 plus the `sdg/` package) and pushes it to your Container Registry. The tag is a hash of the code, so this is quick when nothing changed.
 2. **Launch.** It resolves the run config with your `.env`, injects it into the job, mounts the shared filesystem for Isaac's caches, and passes the S3 keys as MysteryBox secrets. Each launch is recorded in `runs/jobs.json`.
 3. **In the job** (`sdg/run.py`):
-   1. Refuse early if the run is already complete in the bucket, unless the config allows overwriting.
+   1. Refuse early if the run is already complete in the bucket, unless the config allows overwriting. If an earlier job left the run part-done, continue from its last checkpoint.
    2. Link Isaac's caches to the shared filesystem. A warm start takes about 80 s instead of 6 min.
-   3. Generate the frames (`sdg/generate.py`).
-   4. Check the frame count, then run the quality gate (`sdg/gate.py`).
-   5. Upload the run, and write `_SUCCESS` last. That marker is the only sign a run is complete.
+   3. Generate the frames (`sdg/generate.py`). Every `checkpoint_every` frames (default 100), upload the new frames and record the count in `_progress.json`.
+   4. Download any frames earlier jobs rendered, check the frame count, then run the quality gate (`sdg/gate.py`).
+   5. Upload the rest of the run, and write `_SUCCESS` last. That marker is the only sign a run is complete.
 4. **Audit.** Download the run and look at the gate's report, the contact sheets, and the frames.
 
 The job's exit code says whether the run went as expected, so a job ending in FAILED always means something went wrong. See the docstring of `sdg/run.py` for the codes.
@@ -70,9 +70,9 @@ A config inherits from a parent (e.g. `"extends": "common.json"`), then override
 | `description` | Printed at launch. |
 | `smoke_test` | `true` runs the smoke test instead of the generator. |
 | `expect_gate` | `"pass"` (default) or `"fail"`. A run that is meant to fail the gate exits 0 when it does. |
-| `generator` | Passed to the generator: `num_frames`, `rt_subframes`, `seed`, `rtx_settings`, and any key in `DEFAULTS` in `sdg/generate.py`, such as the pool sizes `n_pallet` and `n_forklift`. |
+| `generator` | Passed to the generator: `num_frames`, `rt_subframes`, `seed`, `rtx_settings`, `checkpoint_every`, and any key in `DEFAULTS` in `sdg/generate.py`, such as the pool sizes `n_pallet` and `n_forklift`. |
 | `upload` | `enabled`, `bucket`, `endpoint_url`, `region`, `prefix`, and `overwrite`, which allows replacing a completed run. |
-| `job` | The Nebius job: `registry`, `platform`, `preset`, `disk_size`, `timeout`, `secret`, `shared_fs`, `subnet_id`. |
+| `job` | The Nebius job: `registry`, `platform`, `preset`, `disk_size`, `timeout`, `secret`, `shared_fs`, `subnet_id`, and `preemptible`. |
 
 ## What a run produces
 
@@ -85,7 +85,9 @@ A run lands at `s3://<bucket>/<upload.prefix>/<run_name>/` with the following la
 ├── validation.txt              the gate's report
 ├── contact_<regime>.jpg        frames with boxes drawn on, one sheet per regime
 ├── sim_params.json             per frame: each camera's pose and aim point, objects placed
-├── run.log                     the generator's full log
+├── sim_params/<first>-<last>.json   the same, per checkpoint
+├── _progress.json              frames in the bucket so far, and each job's attempt
+├── logs/run.<attempt>.log      the generator's full log, one per job
 └── <regime>/<regime>/          elevated_fixed and ground_handheld
     ├── rgb/<frame>.png
     ├── object_detection/<frame>.txt     KITTI labels
@@ -114,7 +116,8 @@ docker run --rm --gpus all -v $PWD/runs:/runs -e SDG_WORK_DIR=/runs/work sdg-loc
 
 ## Troubleshooting
 
-- **The job ends in ERROR without running.** The GPU platform is out of capacity. Nothing is billed; try again later.
+- **The job ends in ERROR without running.** The GPU platform is out of capacity, and nothing is billed. Run `nebius capacity resource-advice list --parent-id <tenant-id> --all` to see on-demand and preemptible availability by region. To use preemptible capacity, set `"job": {"preemptible": true}` in the config.
+- **A job ends in ERROR partway through, with no error in its log.** The VM was taken away: a preemptible VM was reclaimed, or (before `HEALTHCHECK NONE` in the `Dockerfile`) the container was marked unhealthy, which ended every job about 12 min after it started. Launch the same config again: the job continues from the last checkpoint in `_progress.json`. Changing the `generator` settings in between makes the job refuse, unless `upload.overwrite` is set, which starts the run again.
 - **A CLI call hangs.** The Nebius login expired and is waiting for a browser sign-in. Run `nebius iam whoami`.
 - **The upload is refused.** The run is already complete in the bucket. Set `"upload": {"overwrite": true}` in the config, or change `run_name`.
 - **Frames look wrong after an Isaac upgrade.** Check the contact sheets first. The camera aiming and the label filter both changed between 4.5 and 6.1.

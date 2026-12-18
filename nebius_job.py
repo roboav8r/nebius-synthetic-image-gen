@@ -110,6 +110,8 @@ def create_command(cfg: dict, image: str, name: str, config_file: Path) -> list[
     ]
     if job.get("subnet_id"):
         cmd += ["--subnet-id", job["subnet_id"]]
+    if job.get("preemptible"):
+        cmd += ["--preemptible", "--follows-spot-price"]
     return cmd
 
 

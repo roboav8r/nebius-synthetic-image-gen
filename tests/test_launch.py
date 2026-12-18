@@ -18,6 +18,13 @@ def test_create_command(tmp_path):
     assert not any("AWS_" in e for e in envs), "keys must only arrive as secrets"
 
 
+def test_preemptible_flags_only_when_asked(tmp_path):
+    flags = {"--preemptible", "--follows-spot-price"}
+    assert not flags & set(nj.create_command(CFG, "i:t", "n", tmp_path / "c.json"))
+    cfg = {**CFG, "job": {**CFG["job"], "preemptible": True}}
+    assert flags <= set(nj.create_command(cfg, "i:t", "n", tmp_path / "c.json"))
+
+
 def test_image_tag_hashes_the_code():
     files = {p.relative_to(nj.ROOT).as_posix() for p in nj.image_files()}
     assert {"Dockerfile", "sdg/run.py", "sdg/generate.py"} <= files

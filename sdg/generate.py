@@ -17,6 +17,10 @@ How this differs from NVIDIA's Replicator examples, and why:
 - Placement, lights and cameras draw from our own seeded RNGs, so a seed
   reproduces a run. Replicator's distributions tick once per rendered frame,
   including the frames Kit burns while loading, which varies run to run.
+- A run can start at any frame (`start_frame`) and give the same frames as
+  one that started at 0: the RNGs are fast-forwarded by drawing, without
+  rendering, every frame before it. `[sdg] checkpoint <n>` lines tell the
+  caller that frames below n are on disk.
 - A large pool of objects is scattered and the camera geometry decides what
   is visible, which gives the dense, small-object frames real warehouses have.
 """
@@ -35,6 +39,10 @@ DEFAULTS = {
     "num_frames": 20,
     "rt_subframes": 16,
     "seed": 0,
+    # Resuming: the first frame to render, and how often to report a
+    # checkpoint (every frame below it is on disk). Neither changes a frame.
+    "start_frame": 0,
+    "checkpoint_every": 100,
     # Kit settings applied before rendering, e.g. {"/rtx/post/aa/op": 4}.
     "rtx_settings": {},
     # Objects in the pool per class.
@@ -549,26 +557,54 @@ def main() -> None:
         rp.hydra_texture.set_updates_enabled(True)
 
     n_frames, rt_subframes, seed = cfg["num_frames"], cfg["rt_subframes"], cfg["seed"]
+    start, every = cfg["start_frame"], cfg["checkpoint_every"]
+    # A private attribute: KittiWriter names every file after it, and adds 1
+    # once a frame's writes are all queued.
+    writer._frame_id = start
     place_rng = random.Random(seed)
     camera_rng = random.Random(seed + 1_000_003)
     light_rng = random.Random(seed + 2_000_003)
     log(f"rendering {n_frames} frames x {len(REGIMES)} regimes @ {RESOLUTION}, "
-        f"rt_subframes={rt_subframes}, seed={seed}")
-    frames, n_placed = {}, []
+        f"rt_subframes={rt_subframes}, seed={seed}, from frame {start}")
+    frames, n_placed, saved = {}, [], start
+    sim_dir = OUTPUT_DIR / "sim_params"
+    sim_dir.mkdir(exist_ok=True)
+
+    def checkpoint() -> None:
+        """Wait for every queued write, then save the camera poses of the
+        frames that are now on disk and report how many are."""
+        nonlocal saved
+        done = min(writer._frame_id, start + len(n_placed))
+        writer.backend.wait_until_done()
+        if done > saved:
+            chunk = {k: frames[str(k)] for k in range(saved, done)}
+            (sim_dir / f"{saved}-{done - 1}.json").write_text(
+                json.dumps({"config": cfg, "frames": chunk}, indent=1))
+            saved = done
+            log(f"checkpoint {done}")
+
     for i in range(n_frames):
-        n_placed.append(place_objects(place_rng, objects, reserved, area, cfg))
+        placed = place_objects(place_rng, objects, reserved, area, cfg)
         drawn = pose_cameras(camera_rng, rigs, area)
         pose_lights(light_rng, lights, area, cfg)
+        if i < start:  # fast-forward: same draws, nothing rendered
+            continue
+        n_placed.append(placed)
         rep.orchestrator.step(delta_time=0.0, rt_subframes=rt_subframes)
         frames[str(i)] = {regime: {**camera_pose(rigs[regime]["prim"]), **drawn[regime]}
                           for regime in REGIMES}
-        frames[str(i)]["n_placed"] = n_placed[-1]
+        frames[str(i)]["n_placed"] = placed
         if i % 50 == 0:
-            log(f"  frame {i}/{n_frames} ({n_placed[-1]}/{len(objects)} placed)")
-    log(f"placed {min(n_placed)}-{max(n_placed)} of {len(objects)} objects per frame")
+            log(f"  frame {i}/{n_frames} ({placed}/{len(objects)} placed)")
+        if (i + 1 - start) % every == 0:
+            checkpoint()
+    if n_placed:
+        log(f"placed {min(n_placed)}-{max(n_placed)} of {len(objects)} objects per frame")
+    else:
+        log("placed nothing: start_frame is past the last frame")
 
     rep.orchestrator.wait_until_complete()
-    (OUTPUT_DIR / "sim_params.json").write_text(json.dumps({"config": cfg, "frames": frames}, indent=1))
+    checkpoint()
     writer.detach()
     for rp in render_products:
         rp.destroy()

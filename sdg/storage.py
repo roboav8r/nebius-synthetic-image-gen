@@ -7,14 +7,18 @@ config's `upload` block.
 
 A run is complete only once its `_SUCCESS` marker exists. `upload_dir` writes
 the marker last, so a partial upload can never pass for a complete one.
+A run in progress keeps `_progress.json` next to its frames, so that a new
+job can continue it; see `sdg/run.py`.
 """
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MARKER = "_SUCCESS"
+PROGRESS = "_progress.json"
 _WORKERS = 16
 
 
@@ -45,13 +49,34 @@ def is_done(cfg: dict, prefix: str) -> bool:
     return MARKER in list_keys(cfg, prefix)
 
 
-def download(cfg: dict, prefix: str, dest: Path, top_level_only: bool = False) -> Path:
+def get_json(cfg: dict, key: str) -> dict | None:
+    """The JSON object at `key`, or None if there is none."""
+    s3 = client(cfg)
+    try:
+        body = s3.get_object(Bucket=cfg["upload"]["bucket"], Key=key)["Body"].read()
+    except s3.exceptions.NoSuchKey:
+        return None
+    return json.loads(body)
+
+
+def put_json(cfg: dict, key: str, data: dict) -> None:
+    client(cfg).put_object(Bucket=cfg["upload"]["bucket"], Key=key,
+                           Body=json.dumps(data, indent=1).encode())
+
+
+def delete(cfg: dict, key: str) -> None:
+    client(cfg).delete_object(Bucket=cfg["upload"]["bucket"], Key=key)
+
+
+def download(cfg: dict, prefix: str, dest: Path, top_level_only: bool = False,
+             keys: list[str] | None = None) -> Path:
     """Copy everything under `prefix/` into `dest`, keeping the layout.
 
     With `top_level_only`, skip subdirectories: that fetches a run's summary,
-    gate report and contact sheets without its frames.
+    gate report and contact sheets without its frames. With `keys`, copy
+    only those (relative to `prefix`).
     """
-    keys = list_keys(cfg, prefix)
+    keys = list_keys(cfg, prefix) if keys is None else keys
     if top_level_only:
         keys = [k for k in keys if "/" not in k]
     if not keys:
@@ -68,18 +93,28 @@ def download(cfg: dict, prefix: str, dest: Path, top_level_only: bool = False) -
     return dest
 
 
-def upload_dir(cfg: dict, src: Path, prefix: str, marker: str | None = None) -> None:
-    """Copy every file under `src` to `prefix/`. If `marker` is given, write
-    it to `prefix/_SUCCESS` after everything else has landed."""
+def upload_files(cfg: dict, src: Path, prefix: str, files: list[Path], quiet: bool = False) -> None:
+    """Copy `files`, which are under `src`, to the same paths under `prefix/`."""
     s3, bucket = client(cfg), cfg["upload"]["bucket"]
-    files = sorted(p for p in Path(src).rglob("*") if p.is_file())
-    print(f"==> uploading {len(files)} files to {url(cfg, prefix)}/")
+    if not quiet:
+        print(f"==> uploading {len(files)} files to {url(cfg, prefix)}/")
 
     def put(path: Path) -> None:
         s3.upload_file(str(path), bucket, f"{prefix}/{path.relative_to(src).as_posix()}")
 
     with ThreadPoolExecutor(_WORKERS) as pool:
         list(pool.map(put, files))
+
+
+def upload_dir(cfg: dict, src: Path, prefix: str, marker: str | None = None,
+               skip: set[str] = frozenset()) -> None:
+    """Copy every file under `src` to `prefix/`, except the relative paths in
+    `skip`. If `marker` is given, write it to `prefix/_SUCCESS` after
+    everything else has landed."""
+    files = sorted(p for p in Path(src).rglob("*")
+                   if p.is_file() and p.relative_to(src).as_posix() not in skip)
+    upload_files(cfg, src, prefix, files)
     if marker is not None:
-        s3.put_object(Bucket=bucket, Key=f"{prefix}/{MARKER}", Body=marker.encode())
+        client(cfg).put_object(Bucket=cfg["upload"]["bucket"], Key=f"{prefix}/{MARKER}",
+                               Body=marker.encode())
         print(f"==> wrote {url(cfg, prefix)}/{MARKER}")
